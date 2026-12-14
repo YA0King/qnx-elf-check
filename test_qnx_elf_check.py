@@ -2,24 +2,35 @@
 import json, os, struct, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from qnx_elf_check import parse_elf, audit_project, render_html, render_sarif
+from qnx_elf_check import (parse_elf, audit_project, render_html,
+                           render_sarif, render_text)
 
 def make_elf(path, machine=183, interp=b"/usr/lib/ldqnx.so.2\x00",
              needed=(b"libc.so.5", b"libpps.so.1"), extra=b"slog2_info pps_create\x00",
-             rpath=None, soname=None, qnx_info=False, exec_stack=False):
+             rpath=None, soname=None, qnx_info=False, exec_stack=False, qnx_syms=True):
     """Minimal ELF64 LE DYN with PT_LOAD/PT_INTERP/PT_DYNAMIC (real layout)."""
+    symnames = ([b"pps_create", b"slog2_info"] if qnx_syms else [b"printf", b"malloc"]) + [b"main"]
     strs = b"\x00"; offs = {}
-    for s in list(needed) + ([rpath] if rpath else []) + ([soname] if soname else []):
+    for s in list(needed) + ([rpath] if rpath else []) + ([soname] if soname else []) + symnames:
         offs[s] = len(strs); strs += s + b"\x00"
     ehsize, phentsize, phnum = 64, 56, 4
     interp_off = ehsize + phentsize*phnum
     strtab_off = interp_off + len(interp)
     dyn_off = strtab_off + len(strs)
+    # dynsym: null + 2 undefined QNX APIs + 1 defined main; DT_HASH nchain=4
+    symtab_off = dyn_off + 16*10
+    hash_off = symtab_off + 24*4
+    def sym(name, shndx):
+        return struct.pack("<IBBHQQ", offs[name] if name else 0, 0x12, 0, shndx, 0, 0)
+    symtab = sym(None, 0) + sym(symnames[0], 0) + sym(symnames[1], 0) + sym(b"main", 1)
+    hashtab = struct.pack("<IIIIII", 1, 4, 0, 0, 0, 0)
     tags = [(1, offs[n]) for n in needed]
     if rpath: tags.append((15, offs[rpath]))
     if soname: tags.append((14, offs[soname]))
-    tags += [(5, strtab_off), (10, len(strs)), (0, 0)]  # STRTAB vaddr==offset (LOAD vaddr 0)
+    tags += [(5, strtab_off), (10, len(strs)), (6, symtab_off), (4, hash_off),
+             (11, 24), (0, 0)]  # vaddr==offset (LOAD vaddr 0)
     dyn = b"".join(struct.pack("<qQ", t, v) for t, v in tags)
+    dyn = dyn.ljust(16*10, b"\x00") + symtab + hashtab
     info = b"NAME=app\nTARGET_OS=QNX\nCPU=AARCH64\n" if qnx_info else b""
     shstr = b"\x00.QNX_info\x00.shstrtab\x00"
     total = dyn_off + len(dyn) + len(extra)
@@ -57,7 +68,7 @@ with tempfile.TemporaryDirectory() as d:
     check("segments", r["segments"] == ["LOAD", "INTERP", "DYNAMIC", "GNU_STACK"], r["segments"])
     # 2 Linux binary flagged
     p2 = make_elf(os.path.join(d, "lin"), machine=62,
-                  interp=b"/lib64/ld-linux-x86-64.so.2\x00", needed=(b"libc.so.6",), extra=b"")
+                  interp=b"/lib64/ld-linux-x86-64.so.2\x00", needed=(b"libc.so.6",), extra=b"", qnx_syms=False)
     r2 = parse_elf(p2)
     check("linux interp warning", any("Linux" in w for w in r2["warnings"]) and not r2["qnx"]["looks_like_qnx"], r2)
     # 3 RPATH host-path leak
@@ -126,4 +137,26 @@ with tempfile.TemporaryDirectory() as d:
                            capture_output=True, text=True)
     check("gates pass qnx+sarif file", gate2.returncode == 0
           and json.load(open(os.path.join(d, "r.sarif")))["version"] == "2.1.0", gate2.stderr)
+    # 13 dynsym proof + verdict + text + manifest cross-check
+    rd = parse_elf(p)
+    check("dynsym qnx api symbols", rd["qnx_api_symbols"] == ["pps_create", "slog2_info"]
+          and rd["undefined_symbol_count"] == 2
+          and rd["qnx"]["api_evidence_source"] == "dynsym", rd["qnx_api_symbols"])
+    check("verdict strong scored", rd["qnx"]["verdict"] == "strong"
+          and rd["qnx"]["evidence_score"] >= 55 and rd["qnx"]["evidence"], rd["qnx"])
+    check("linux verdict not-qnx", parse_elf(p2)["qnx"]["verdict"] == "not-qnx")
+    txt = render_text(rp)
+    check("text format", "readiness 100%" in txt and "verdict=strong" in txt, txt)
+    man = audit_project(proj2, "[+optional] lib/libc.so.5=libc.so.5\n")["dependency_closure"]
+    check("manifest cross-check", man["unresolved_after_manifest"] == []
+          and "libc.so.5" in man["manifest_provided"], man)
+    man2 = audit_project(proj2, "usr/lib/libfoo.so.9\n")["dependency_closure"]
+    check("manifest missing lib stays", man2["unresolved_after_manifest"] == ["libc.so.5"], man2)
+    cli_txt = subprocess.run([sys.executable, os.path.join(HERE, "qnx_elf_check.py"),
+                              proj, "--format", "text"], capture_output=True, text=True)
+    check("cli text exit0", cli_txt.returncode == 0 and "verdict=" in cli_txt.stdout,
+          cli_txt.stderr)
+    demo = parse_elf(os.path.join(HERE, "examples", "demo-project", "app"))
+    check("no-symtab artifact no crash", demo["elf"]
+          and demo["qnx"]["verdict"] == "strong", demo.get("qnx"))
 print(f"{passed}/{passed} tests pass")

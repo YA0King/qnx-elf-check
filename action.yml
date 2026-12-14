@@ -1,0 +1,28 @@
+name: qnx-elf-check
+description: Binary-first QNX artifact check (ldqnx, QNX_info, dynsym APIs, dependency closure) for CI
+inputs:
+  path:
+    description: Built ELF file or project directory to check
+    required: true
+  expect-arch:
+    description: Fail unless every ELF is this arch (x86-64, AArch64, ARM)
+    required: false
+    default: ""
+  require-qnx:
+    description: Fail unless every ELF carries QNX evidence
+    required: false
+    default: "true"
+  manifest:
+    description: Optional mkifs .build/image manifest to cross-check DT_NEEDED
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        args=("${{ inputs.path }}" --format text)
+        [ -n "${{ inputs.expect-arch }}" ] && args+=(--expect-arch "${{ inputs.expect-arch }}")
+        [ "${{ inputs.require-qnx }}" = "true" ] && args+=(--require-qnx)
+        [ -n "${{ inputs.manifest }}" ] && args+=(--manifest "${{ inputs.manifest }}")
+        python3 "${{ github.action_path }}/qnx_elf_check.py" "${args[@]}"
